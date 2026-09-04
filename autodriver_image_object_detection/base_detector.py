@@ -24,6 +24,7 @@ from autodriver_image_object_detection.utils.common import (
     update_tracker_param,
 )
 from autodriver_image_object_detection.utils.geometry_utils import polygon_axis
+from autodriver_image_object_detection.utils.profiling import StageProfiler
 
 
 class BaseDetector(Node):
@@ -61,6 +62,11 @@ class BaseDetector(Node):
     def __init__(self, node_name: str):
         super().__init__(node_name)
         self._init_callback_groups()
+        # Disabled placeholder so create_detections_array() can profile
+        # unconditionally. Subclasses that want real numbers overwrite this with
+        # setup_profiler(self); tracking_node_2d never does, and would otherwise
+        # raise AttributeError inside the shared parsing path.
+        self.profiler = StageProfiler(enabled=False)
 
     def _init_callback_groups(self) -> None:
         self._sub_cb_group = MutuallyExclusiveCallbackGroup()
@@ -524,10 +530,11 @@ class BaseDetector(Node):
         # result.plot() rasterises boxes/masks/labels onto a fresh image and is
         # expensive (notably on Jetson). Only render when a consumer exists.
         render = self.show_image or self.publish_debug_image
-        detection_image = (
-            result.plot(conf=True, labels=True, boxes=True, masks=True, probs=True)
-            if render else None
-        )
+        detection_image = None
+        if render:
+            with self.profiler.measure('msg_plot'):
+                detection_image = result.plot(
+                    conf=True, labels=True, boxes=True, masks=True, probs=True)
         if self.show_image:
             try:
                 cv2.imshow('detection', detection_image)
@@ -545,7 +552,8 @@ class BaseDetector(Node):
             return detections_msg, detection_image, mask_img
 
         if result.masks is not None and render:
-            mask_img = (torch.sum(result.masks.data, dim=0).cpu().numpy() * 255).astype(np.uint8)
+            with self.profiler.measure('msg_maskcomp'):
+                mask_img = (torch.sum(result.masks.data, dim=0).cpu().numpy() * 255).astype(np.uint8)
             if self.show_image:
                 try:
                     cv2.imshow('mask', mask_img)
@@ -569,7 +577,8 @@ class BaseDetector(Node):
         # take it once.
         mask_polys = None
         if self.publish_oriented_bbox and result.masks is not None:
-            mask_polys = result.masks.xy
+            with self.profiler.measure('msg_maskxy'):
+                mask_polys = result.masks.xy
 
         for i, (bbox, cls, conf) in enumerate(zip(all_xywh, all_cls, all_conf)):
             x, y, w, h = bbox
@@ -577,7 +586,8 @@ class BaseDetector(Node):
             theta = 0.0
 
             if mask_polys is not None and i < len(mask_polys):
-                axis = polygon_axis(mask_polys[i])
+                with self.profiler.measure('msg_axis'):
+                    axis = polygon_axis(mask_polys[i])
                 if axis is not None:
                     theta = axis.angle
                     if self.oriented_bbox_size_mode == 'moments':

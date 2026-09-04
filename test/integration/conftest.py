@@ -86,3 +86,70 @@ def model_path():
     if not os.path.exists(MODEL_PATH):
         pytest.skip(f'{MODEL_PATH} not present')
     return MODEL_PATH
+
+
+# --------------------------------------------------------------- shared drivers
+# These live here rather than in a test module because more than one module needs
+# them and `test/integration` has no `__init__.py`, so a cross-module import would
+# depend on pytest's sys.path insertion.
+
+@pytest.fixture
+def make_image():
+    """``make_image(node, width=320, height=256)`` -> a stamped bgr8 Image."""
+    def make(node, width=320, height=256):
+        import numpy as np
+        from sensor_msgs.msg import Image
+        frame = np.zeros((height, width, 3), dtype=np.uint8)
+        msg = Image()
+        msg.header.stamp = node.get_clock().now().to_msg()
+        msg.header.frame_id = 'camera'
+        msg.height = height
+        msg.width = width
+        msg.encoding = 'bgr8'
+        msg.is_bigendian = 0
+        msg.step = width * 3
+        msg.data = frame.tobytes()
+        return msg
+    return make
+
+
+@pytest.fixture
+def drive_one_frame(make_image):
+    """``drive_one_frame(node)`` -- push one frame through the real worker thread.
+
+    Waits for the frame to be COMMITTED (a new `frame_total` sample), not merely
+    accepted, so a test can assert on what the profiler recorded. Driving more than
+    one frame is fine: each call waits for the count to advance.
+    """
+    import time
+
+    def drive(node, timeout=90.0):
+        before = len(node.profiler._history.get('frame_total', ()))
+        node.image_callback(make_image(node))
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if len(node.profiler._history.get('frame_total', ())) > before:
+                return
+            time.sleep(0.05)
+        pytest.fail('the inference worker never committed a frame')
+    return drive
+
+
+@pytest.fixture
+def subscribe():
+    """``subscribe(node, pub)`` -- attach a real subscriber and wait for the match.
+
+    Discovery happens in the middleware's own threads, so no spinning is required,
+    but it is not instant either: asserting on the count without waiting flakes.
+    """
+    import time
+
+    def attach(node, pub, timeout=15.0):
+        node.create_subscription(pub.msg_type, pub.topic_name, lambda _msg: None, 1)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if pub.get_subscription_count() > 0:
+                return
+            time.sleep(0.05)
+        pytest.fail(f'no subscriber match on {pub.topic_name} within {timeout}s')
+    return attach

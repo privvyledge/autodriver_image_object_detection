@@ -52,7 +52,10 @@ def _feed_one_frame(node, timeout=30.0):
     msg = node.bridge.cv2_to_imgmsg(frame, encoding='bgr8')
     msg.header.frame_id = 'camera_color_optical_frame'
 
-    node._image_queue.put(msg)
+    # Through the real callback: the queue payload is (enqueue timestamp, msg), and
+    # image_callback is what stamps it. Hand-building the tuple here would let the
+    # two drift apart silently.
+    node.image_callback(msg)
     try:
         return published.get(timeout=timeout)
     except queue.Empty:

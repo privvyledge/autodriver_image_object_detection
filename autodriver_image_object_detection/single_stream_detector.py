@@ -2,6 +2,7 @@
 import os
 import queue
 import threading
+import time
 
 import cv2
 import rclpy
@@ -103,6 +104,15 @@ class SingleStreamDetector(BaseDetector):
 
         self.add_on_set_parameters_callback(self.parameter_change_callback)
 
+        # Frames evicted by the drop-oldest queue. MONOTONIC, and written only by
+        # image_callback, which is on a MutuallyExclusiveCallbackGroup and therefore
+        # single-threaded; the inference thread only reads it and tracks what it has
+        # already reported. A read-then-zero across the two threads would silently
+        # lose any eviction landing between the load and the store -- and this
+        # counter carries the whole explanation for the output rate (30.006 Hz in,
+        # 15.65 Hz out, 48% dropped), so an undercount is not cosmetic.
+        self._dropped_total = 0
+        self._dropped_reported = 0
         self._image_queue = queue.Queue(maxsize=2)
         self._inference_thread = threading.Thread(target=self._inference_worker, daemon=True)
         self._inference_thread.start()
@@ -116,27 +126,41 @@ class SingleStreamDetector(BaseDetector):
     # ---------------------------------------------------------------- callbacks
 
     def image_callback(self, msg):
+        # Cheap by design: enqueue and return. The work happens on the inference
+        # thread, so this callback never blocks the executor. The queue is
+        # drop-oldest, and the drop count is the direct measure of how far the
+        # source outruns the pipeline -- nothing counted it before.
         if self._image_queue.full():
             try:
                 self._image_queue.get_nowait()
+                self._dropped_total += 1
             except queue.Empty:
                 pass
         try:
-            self._image_queue.put_nowait(msg)
+            self._image_queue.put_nowait((time.perf_counter(), msg))
         except queue.Full:
-            pass
+            self._dropped_total += 1
 
     def _inference_worker(self):
         while rclpy.ok():
             try:
-                msg = self._image_queue.get(timeout=0.1)
+                enqueued_at, msg = self._image_queue.get(timeout=0.1)
             except queue.Empty:
                 continue
+            frame_t0 = time.perf_counter()
             try:
-                (cv_image, msg_encoding, image_frame_id, msg_timestamp, msg_fmt,
-                 conversion, inverse_conversion, is_color, is_depth,
-                 compressed_msg_codec) = parse_image_message(
-                    msg, self.bridge, self.image_message_format, logger=self.get_logger())
+                # Time the frame spent waiting for this thread. A rising queue_wait
+                # with a flat frame_total means the source is faster than we are.
+                self.profiler.record('queue_wait', (frame_t0 - enqueued_at) * 1000.0)
+                total = self._dropped_total
+                self.profiler.record_counter('dropped', total - self._dropped_reported)
+                self._dropped_reported = total
+
+                with self.profiler.measure('decode'):
+                    (cv_image, msg_encoding, image_frame_id, msg_timestamp, msg_fmt,
+                     conversion, inverse_conversion, is_color, is_depth,
+                     compressed_msg_codec) = parse_image_message(
+                        msg, self.bridge, self.image_message_format, logger=self.get_logger())
 
                 if self.imgsz is None:
                     self.image_height, self.image_width = cv_image.shape[:2]
@@ -153,48 +177,72 @@ class SingleStreamDetector(BaseDetector):
 
                 if (self.resize_image
                         and (self.image_height, self.image_width) != (self.imgsz[0], self.imgsz[1])):
-                    cv_image = cv2.resize(cv_image, (self.imgsz[1], self.imgsz[0]))
+                    with self.profiler.measure('resize'):
+                        cv_image = cv2.resize(cv_image, (self.imgsz[1], self.imgsz[0]))
 
                 with self.profiler.measure("detection"):
                     self.detect_objects(cv_image)
                 self.profiler.record_speed(self.results)
-                detection_msg, detection_image, mask_img = self.parse_results(self.results, msg.header)
+                # Ultralytics reports preprocess/inference/postprocess; whatever is
+                # left of the call's wall time is the tracker (model.track when
+                # track_2d) plus per-call overhead, and is invisible otherwise.
+                self.profiler.record_derived(
+                    'track_over', minuend='detection',
+                    subtrahends=('det_pre', 'det_inf', 'det_post'))
+
+                with self.profiler.measure('msg_build'):
+                    detection_msg, detection_image, mask_img = self.parse_results(
+                        self.results, msg.header)
+                # msg_build minus its own instrumented sub-stages: the actual
+                # Detection2DArray construction.
+                self.profiler.record_derived(
+                    'msg_pack', minuend='msg_build',
+                    subtrahends=tuple(k for k in ('msg_plot', 'msg_maskcomp',
+                                                  'msg_maskxy', 'msg_axis')
+                                      if self.profiler.recorded_this_frame(k)))
 
                 if detection_msg is None:
-                    self.profiler.flush(self)
+                    self._flush_frame(frame_t0)
                     continue
-                self.detection_results_pub.publish(detection_msg)
+                with self.profiler.measure('pub_det'):
+                    self.detection_results_pub.publish(detection_msg)
+                self._record_e2e_age(msg_timestamp)
 
                 if detection_image is not None and self.publish_debug_image:
-                    if conversion is not None:
-                        detection_image = cv2.cvtColor(detection_image, inverse_conversion)
+                    with self.profiler.measure('dbg_encode'):
+                        if conversion is not None:
+                            detection_image = cv2.cvtColor(detection_image, inverse_conversion)
 
-                    if self.image_message_format in ('compressed', 'packet'):
-                        det_img_msg = self.bridge.cv2_to_compressed_imgmsg(
-                            detection_image, dst_format=compressed_msg_codec)
-                    else:
-                        det_img_msg = self.bridge.cv2_to_imgmsg(detection_image, encoding=msg_fmt)
-                    det_img_msg.header.frame_id = image_frame_id
-                    det_img_msg.header.stamp = msg_timestamp
+                        if self.image_message_format in ('compressed', 'packet'):
+                            det_img_msg = self.bridge.cv2_to_compressed_imgmsg(
+                                detection_image, dst_format=compressed_msg_codec)
+                        else:
+                            det_img_msg = self.bridge.cv2_to_imgmsg(detection_image, encoding=msg_fmt)
+                        det_img_msg.header.frame_id = image_frame_id
+                        det_img_msg.header.stamp = msg_timestamp
 
                     if self.detection_image_topic:
-                        self.detection_image_pub.publish(det_img_msg)
+                        with self.profiler.measure('dbg_publish'):
+                            self.detection_image_pub.publish(det_img_msg)
 
                     if self.segmentation_mask_image_topic and mask_img is not None:
-                        if self.image_message_format in ('compressed', 'packet'):
-                            mask_msg = self.bridge.cv2_to_compressed_imgmsg(
-                                mask_img, dst_format=compressed_msg_codec)
-                        else:
-                            mask_msg = self.bridge.cv2_to_imgmsg(mask_img, encoding='mono8')
-                        mask_msg.header.frame_id = image_frame_id
-                        mask_msg.header.stamp = msg_timestamp
-                        self.segmentation_mask_image_pub.publish(mask_msg)
+                        with self.profiler.measure('dbg_encode'):
+                            if self.image_message_format in ('compressed', 'packet'):
+                                mask_msg = self.bridge.cv2_to_compressed_imgmsg(
+                                    mask_img, dst_format=compressed_msg_codec)
+                            else:
+                                mask_msg = self.bridge.cv2_to_imgmsg(mask_img, encoding='mono8')
+                            mask_msg.header.frame_id = image_frame_id
+                            mask_msg.header.stamp = msg_timestamp
+                        with self.profiler.measure('dbg_publish'):
+                            self.segmentation_mask_image_pub.publish(mask_msg)
 
                     if self.segmentation_image_topic and mask_img is not None:
-                        cv_image_inv = cv_image
-                        if inverse_conversion is not None:
-                            cv_image_inv = cv2.cvtColor(cv_image, inverse_conversion)
-                        color_mask = cv2.bitwise_and(cv_image_inv, cv_image_inv, mask=mask_img)
+                        with self.profiler.measure('dbg_encode'):
+                            cv_image_inv = cv_image
+                            if inverse_conversion is not None:
+                                cv_image_inv = cv2.cvtColor(cv_image, inverse_conversion)
+                            color_mask = cv2.bitwise_and(cv_image_inv, cv_image_inv, mask=mask_img)
                         if self.show_image:
                             try:
                                 cv2.imshow('color_mask_image', color_mask)
@@ -205,19 +253,52 @@ class SingleStreamDetector(BaseDetector):
                                 )
                                 self.show_image = False
 
-                        if self.image_message_format in ('compressed', 'packet'):
-                            cmask_msg = self.bridge.cv2_to_compressed_imgmsg(
-                                color_mask, dst_format=compressed_msg_codec)
-                        else:
-                            cmask_msg = self.bridge.cv2_to_imgmsg(color_mask, encoding=msg_fmt)
-                        cmask_msg.header.frame_id = image_frame_id
-                        cmask_msg.header.stamp = msg_timestamp
-                        self.segmentation_image_pub.publish(cmask_msg)
+                        with self.profiler.measure('dbg_encode'):
+                            if self.image_message_format in ('compressed', 'packet'):
+                                cmask_msg = self.bridge.cv2_to_compressed_imgmsg(
+                                    color_mask, dst_format=compressed_msg_codec)
+                            else:
+                                cmask_msg = self.bridge.cv2_to_imgmsg(color_mask, encoding=msg_fmt)
+                            cmask_msg.header.frame_id = image_frame_id
+                            cmask_msg.header.stamp = msg_timestamp
+                        with self.profiler.measure('dbg_publish'):
+                            self.segmentation_image_pub.publish(cmask_msg)
 
-                self.profiler.flush(self)
+                self._flush_frame(frame_t0)
 
             except Exception as e:
+                # Flush anyway: a frame that failed still consumed time, and dropping
+                # it from the window makes the profile look better than the node is.
+                self._flush_frame(frame_t0)
                 self.get_logger().error(f'Error processing image: {e}')
+
+    # ------------------------------------------------------------- profiling
+
+    def _record_e2e_age(self, msg_timestamp):
+        """Record the age of the data we just published, in ms.
+
+        `now - msg.header.stamp` is what the controller actually consumes: capture,
+        transport, queue wait and every processing stage combined. Guarded because
+        a bag replayed without use_sim_time can produce a nonsense stamp.
+        """
+        if not self.profiler.enabled:
+            return
+        try:
+            stamp_ns = msg_timestamp.sec * 1_000_000_000 + msg_timestamp.nanosec
+            age_ms = (self.get_clock().now().nanoseconds - stamp_ns) * 1e-6
+        except (AttributeError, TypeError):
+            return
+        if 0.0 <= age_ms < 60_000.0:
+            self.profiler.record('e2e_age', age_ms)
+
+    def _flush_frame(self, frame_t0):
+        """Record the whole-iteration wall time, then commit the frame.
+
+        frame_total is the denominator for the share column and the residual check:
+        frame_total minus the instrumented stages is time nothing accounted for.
+        """
+        self.profiler.record('frame_total', (time.perf_counter() - frame_t0) * 1000.0)
+        self.profiler.flush(self)
 
     def camera_info_callback(self, msg):
         if self.camera_info is None or not self.static_camera_info:
