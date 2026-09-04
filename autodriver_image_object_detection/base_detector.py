@@ -700,14 +700,22 @@ class BaseDetector(Node):
                     else:
                         w, h = axis.major, axis.minor
 
-            if (self.track_2d and self.plot_tracks and detection_image is not None
+            if (self.track_2d and self.plot_tracks
                     and hasattr(self, 'track_history')):
+                # ACCUMULATE unconditionally. The trail means "the last 30
+                # detections"; gating this on detection_image would silently
+                # redefine it as "the last 30 RENDERED frames", making its shape
+                # depend on the debug-image rate cap and on whether anyone happens
+                # to be subscribed. An append plus a 30-element trim is free.
                 track = self.track_history[track_id]
                 track.append((float(x), float(y)))
                 if len(track) > 30:
                     track.pop(0)
-                pts = np.hstack(track).astype(np.int32).reshape((-1, 1, 2))
-                cv2.polylines(detection_image, [pts], isClosed=False, color=(230, 230, 230), thickness=5)
+                # DRAW only when there is an image to draw on.
+                if detection_image is not None:
+                    pts = np.hstack(track).astype(np.int32).reshape((-1, 1, 2))
+                    cv2.polylines(detection_image, [pts], isClosed=False,
+                                  color=(230, 230, 230), thickness=5)
 
             detections_msg.detections.append(
                 pack_2d_detection(x, y, w, h, result.names.get(int(cls)), conf,
