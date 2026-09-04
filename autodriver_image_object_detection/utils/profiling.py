@@ -34,13 +34,23 @@ class StageProfiler:
     """
 
     def __init__(self, enabled=False, log=True, publish=False,
-                 log_interval=5.0, window=200, publisher=None):
+                 log_interval=5.0, window=200, publisher=None, warmup=0):
         self.enabled = enabled
         self.log = log
         self.publish = publish
         self.log_interval = log_interval
         self.window = window
         self._publisher = publisher
+        # Frames discarded before anything is committed. The first inference on a
+        # fresh model pays lazy CUDA/graph init -- measured 3.5 s against a 190 ms
+        # steady state on CPU here -- and one such sample moves the mean of a
+        # 200-frame window by more than any optimisation this profile could
+        # motivate. Discarding it is not hiding a cost: startup is a real cost, it
+        # is just not the per-frame cost this table is about.
+        # Defaults to 0 here so a directly constructed profiler records everything
+        # it is given; `setup_profiler` is what applies the node default of 10.
+        self.warmup = int(warmup)
+        self._warmed = 0
 
         # rolling history of committed ms per stage
         self._history = {}
@@ -50,6 +60,14 @@ class StageProfiler:
         self._frame = {}
         # most-recent committed value per stage
         self._last = {}
+        # stages recorded as integer counts rather than milliseconds
+        self._counters = set()
+        # stage used as the denominator for the share-of-frame column
+        self._total_stage = 'frame_total'
+        # Stages that are NOT components of frame_total, so a share of it would be
+        # a meaningless fraction: queue_wait happens before the frame starts, and
+        # e2e_age spans capture and transport as well. Measured 141.9% before this.
+        self._no_share = {'queue_wait', 'e2e_age'}
         # last aggregate-log time, in seconds (node clock); set on first flush
         self._last_log_t = None
 
@@ -78,6 +96,44 @@ class StageProfiler:
             self._history[stage] = deque(maxlen=self.window)
             self._order.append(stage)
         self._frame[stage] = self._frame.get(stage, 0.0) + float(ms)
+
+    def record_counter(self, stage, n=1):
+        """Add an integer count (not milliseconds) into the current frame.
+
+        Counts flow through `flush()` and the rolling window exactly like a timing,
+        but `_format_stats()` reports them as sum/max/n rather than as a duration
+        with a share-of-frame column. Used for things like dropped frames, where a
+        "mean of 0.4 ms" would be nonsense.
+        """
+        if not self.enabled:
+            return
+        self._counters.add(stage)
+        self.record(stage, n)
+
+    def recorded_this_frame(self, stage):
+        """True if `stage` has a value in the frame currently being accumulated."""
+        return stage in self._frame
+
+    def record_derived(self, stage, *, minuend, subtrahends):
+        """Record `minuend - sum(subtrahends)` from stages already in this frame.
+
+        Returns None and records nothing if any named stage is missing from the
+        current frame, so a partial frame cannot manufacture a bogus residual. The
+        result is clamped at 0: the Ultralytics `speed` dict and our own wall clock
+        are separate measurements and can disagree by microseconds.
+        """
+        if not self.enabled:
+            return None
+        if minuend not in self._frame:
+            return None
+        total = self._frame[minuend]
+        for name in subtrahends:
+            if name not in self._frame:
+                return None
+            total -= self._frame[name]
+        value = max(0.0, total)
+        self.record(stage, value)
+        return value
 
     def record_speed(self, results, prefix="det"):
         """Record Ultralytics `Results.speed` (preprocess/inference/postprocess ms).
@@ -111,6 +167,11 @@ class StageProfiler:
             self._frame = {}
             return
 
+        if self._warmed < self.warmup:
+            self._warmed += 1
+            self._frame = {}
+            return
+
         committed = {}
         for stage in self._order:
             if stage in self._frame:
@@ -132,6 +193,12 @@ class StageProfiler:
                 node.get_logger().info(self._format_stats())
 
     def _format_stats(self):
+        # Denominator for the share column: the mean of the whole-frame stage, when
+        # one is being recorded. Shares are what turn a table of durations into an
+        # answer about where the time goes.
+        total_hist = self._history.get(self._total_stage)
+        total_mean = (sum(total_hist) / len(total_hist)) if total_hist else None
+
         parts = []
         for stage in self._order:
             hist = self._history.get(stage)
@@ -139,15 +206,27 @@ class StageProfiler:
                 continue
             vals = list(hist)
             n = len(vals)
+            if stage in self._counters:
+                parts.append(f'{stage}: sum={sum(vals):.0f} max={max(vals):.0f} n={n}')
+                continue
             mean = sum(vals) / n
+            share = ''
+            if total_mean and stage not in self._no_share:
+                share = f' share={100.0 * mean / total_mean:.1f}%'
             parts.append(
-                f'{stage}: mean={mean:.2f} min={min(vals):.2f} '
-                f'max={max(vals):.2f} n={n}')
+                f'{stage}: mean={mean:.2f} p50={_percentile(vals, 50):.2f} '
+                f'p95={_percentile(vals, 95):.2f} min={min(vals):.2f} '
+                f'max={max(vals):.2f}{share} n={n}')
         return 'profile [ms] | ' + ' | '.join(parts)
 
     # ------------------------------------------------------------ live setters
 
     def set_enabled(self, value):
+        # Re-arm the warmup on every transition into enabled: profiling switched on
+        # at runtime is usually switched on right after a model or parameter change,
+        # which is exactly when the next frame is an outlier again.
+        if bool(value) and not self.enabled:
+            self._warmed = 0
         self.enabled = bool(value)
 
     def set_log(self, value):
@@ -158,6 +237,16 @@ class StageProfiler:
 
     def set_log_interval(self, value):
         self.log_interval = float(value)
+
+
+def _percentile(values, q):
+    """Nearest-rank percentile of `values` (unsorted, non-empty). q in [0, 100]."""
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    # nearest-rank: the smallest value at or above q% of the samples
+    rank = max(1, int(round(q / 100.0 * len(ordered))))
+    return ordered[rank - 1]
 
 
 def build_profile_msg(values):
@@ -184,6 +273,7 @@ def setup_profiler(node, topic="~/profile"):
       - `profile_publish`      (bool,  False)  per-frame Float32MultiArray topic
       - `profile_log_interval` (float, 5.0)    seconds between aggregate logs
       - `profile_window`       (int,   200)    rolling-window sample count
+      - `profile_warmup`       (int,   10)     frames discarded before recording
 
     The Float32MultiArray publisher is always created (an idle publisher is
     negligible) so every flag stays runtime-toggleable.
@@ -200,11 +290,13 @@ def setup_profiler(node, topic="~/profile"):
     publish = _declare('profile_publish', False)
     log_interval = _declare('profile_log_interval', 5.0)
     window = _declare('profile_window', 200)
+    warmup = _declare('profile_warmup', 10)
 
     publisher = node.create_publisher(Float32MultiArray, topic, 10)
     return StageProfiler(
         enabled=enabled, log=log, publish=publish,
-        log_interval=log_interval, window=window, publisher=publisher)
+        log_interval=log_interval, window=window, publisher=publisher,
+        warmup=warmup)
 
 
 def apply_profiler_param(profiler, name, value):

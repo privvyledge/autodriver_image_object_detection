@@ -7,6 +7,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 
 from autodriver_image_object_detection.utils.profiling import (  # noqa: E402
     StageProfiler,
+    _percentile,
     apply_profiler_param,
     build_profile_msg,
 )
@@ -268,6 +269,219 @@ class TestApplyProfilerParam(unittest.TestCase):
         self.assertIs(self.profiler.enabled, True)
         apply_profiler_param(self.profiler, 'profile_log_interval', 3)
         self.assertIsInstance(self.profiler.log_interval, float)
+
+
+class TestPercentile(unittest.TestCase):
+    """Nearest-rank percentile — no interpolation, always a real sample."""
+
+    def test_single_value(self):
+        self.assertEqual(_percentile([7.0], 95), 7.0)
+
+    def test_p50_and_p95_are_actual_samples(self):
+        vals = [float(i) for i in range(1, 101)]
+        self.assertEqual(_percentile(vals, 50), 50.0)
+        self.assertEqual(_percentile(vals, 95), 95.0)
+
+    def test_input_order_does_not_matter(self):
+        self.assertEqual(_percentile([30.0, 10.0, 20.0], 50), 20.0)
+
+    def test_p95_of_a_short_window_is_the_max(self):
+        # 3 samples: rank(95) rounds to 3, so p95 is the largest — the tail must
+        # never read lower than a value actually seen.
+        self.assertEqual(_percentile([1.0, 2.0, 9.0], 95), 9.0)
+
+
+class TestRecordCounter(unittest.TestCase):
+    """Counters flow through flush() but are formatted as counts, not durations."""
+
+    def setUp(self):
+        self.profiler = StageProfiler(enabled=True, log=False, publish=False)
+        self.node = FakeNode()
+
+    def test_counter_accumulates_within_a_frame(self):
+        self.profiler.record_counter('dropped', 2)
+        self.profiler.record_counter('dropped', 3)
+        self.assertEqual(self.profiler._frame['dropped'], 5)
+
+    def test_counter_is_reported_as_a_sum_not_a_mean(self):
+        for n in (1, 2, 3):
+            self.profiler.record_counter('dropped', n)
+            self.profiler.flush(self.node)
+        stats = self.profiler._format_stats()
+        self.assertIn('dropped: sum=6 max=3 n=3', stats)
+        self.assertNotIn('dropped: mean', stats)
+
+    def test_counter_is_a_noop_when_disabled(self):
+        disabled = StageProfiler(enabled=False)
+        disabled.record_counter('dropped', 5)
+        self.assertEqual(disabled._frame, {})
+        self.assertEqual(disabled._counters, set())
+
+    def test_zero_is_still_recorded(self):
+        # A frame that dropped nothing must contribute a sample, or the mean drop
+        # rate is computed over only the bad frames.
+        self.profiler.record_counter('dropped', 0)
+        self.profiler.flush(self.node)
+        self.assertEqual(list(self.profiler._history['dropped']), [0])
+
+
+class TestRecordDerived(unittest.TestCase):
+    """A residual stage computed from other stages in the same frame."""
+
+    def setUp(self):
+        self.profiler = StageProfiler(enabled=True, log=False, publish=False)
+
+    def test_residual_is_the_difference(self):
+        self.profiler.record('detection', 100.0)
+        self.profiler.record('det_pre', 10.0)
+        self.profiler.record('det_inf', 60.0)
+        self.profiler.record('det_post', 5.0)
+        value = self.profiler.record_derived(
+            'track_over', minuend='detection',
+            subtrahends=('det_pre', 'det_inf', 'det_post'))
+        self.assertAlmostEqual(value, 25.0)
+        self.assertAlmostEqual(self.profiler._frame['track_over'], 25.0)
+
+    def test_missing_subtrahend_records_nothing(self):
+        # Ultralytics reports no speed dict when inference failed; a residual
+        # computed from a partial frame would be pure fiction.
+        self.profiler.record('detection', 100.0)
+        self.assertIsNone(self.profiler.record_derived(
+            'track_over', minuend='detection', subtrahends=('det_inf',)))
+        self.assertNotIn('track_over', self.profiler._frame)
+
+    def test_missing_minuend_records_nothing(self):
+        self.assertIsNone(self.profiler.record_derived(
+            'track_over', minuend='detection', subtrahends=()))
+        self.assertNotIn('track_over', self.profiler._frame)
+
+    def test_negative_residual_is_clamped_to_zero(self):
+        # The wall clock and Ultralytics' own timers are separate measurements and
+        # can disagree by microseconds; a negative duration is not reportable.
+        self.profiler.record('detection', 10.0)
+        self.profiler.record('det_inf', 10.5)
+        value = self.profiler.record_derived(
+            'track_over', minuend='detection', subtrahends=('det_inf',))
+        self.assertEqual(value, 0.0)
+
+    def test_is_a_noop_when_disabled(self):
+        disabled = StageProfiler(enabled=False)
+        self.assertIsNone(disabled.record_derived(
+            'track_over', minuend='detection', subtrahends=()))
+
+
+class TestRecordedThisFrame(unittest.TestCase):
+
+    def test_reports_only_the_current_frame(self):
+        profiler = StageProfiler(enabled=True, log=False, publish=False)
+        self.assertFalse(profiler.recorded_this_frame('decode'))
+        profiler.record('decode', 1.0)
+        self.assertTrue(profiler.recorded_this_frame('decode'))
+        profiler.flush(FakeNode())
+        self.assertFalse(profiler.recorded_this_frame('decode'))
+
+
+class TestWarmup(unittest.TestCase):
+    """Discarding the first N frames — the model's lazy init is not a per-frame cost."""
+
+    def setUp(self):
+        self.node = FakeNode()
+
+    def test_default_construction_discards_nothing(self):
+        # A directly constructed profiler records what it is handed; only
+        # setup_profiler applies the node-level default.
+        profiler = StageProfiler(enabled=True, log=False)
+        self.assertEqual(profiler.warmup, 0)
+        profiler.record('decode', 5.0)
+        profiler.flush(self.node)
+        self.assertEqual(list(profiler._history['decode']), [5.0])
+
+    def test_warmup_frames_are_not_committed(self):
+        profiler = StageProfiler(enabled=True, log=False, warmup=2)
+        for ms in (900.0, 800.0, 10.0, 12.0):
+            profiler.record('decode', ms)
+            profiler.flush(self.node)
+        # The two startup outliers are gone; the steady state is what is reported.
+        self.assertEqual(list(profiler._history['decode']), [10.0, 12.0])
+
+    def test_a_warmup_frame_still_clears_the_accumulator(self):
+        profiler = StageProfiler(enabled=True, log=False, warmup=1)
+        profiler.record('decode', 900.0)
+        profiler.flush(self.node)
+        self.assertEqual(profiler._frame, {})
+
+    def test_enabling_at_runtime_re_arms_the_warmup(self):
+        profiler = StageProfiler(enabled=True, log=False, warmup=1)
+        profiler.record('decode', 900.0)
+        profiler.flush(self.node)          # consumes the warmup
+        profiler.set_enabled(False)
+        profiler.set_enabled(True)         # re-arms it
+        profiler.record('decode', 900.0)
+        profiler.flush(self.node)
+        # record() registers the stage's deque eagerly, so the check is that
+        # nothing was COMMITTED into it, not that the key is absent.
+        self.assertEqual(list(profiler._history['decode']), [])
+
+    def test_staying_enabled_does_not_re_arm(self):
+        profiler = StageProfiler(enabled=True, log=False, warmup=1)
+        profiler.record('decode', 900.0)
+        profiler.flush(self.node)
+        profiler.set_enabled(True)
+        profiler.record('decode', 10.0)
+        profiler.flush(self.node)
+        self.assertEqual(list(profiler._history['decode']), [10.0])
+
+
+class TestFormatStats(unittest.TestCase):
+    """The aggregate line: tail percentiles and share of the whole frame."""
+
+    def setUp(self):
+        self.profiler = StageProfiler(enabled=True, log=False, publish=False)
+        self.node = FakeNode()
+
+    def _run(self, frames):
+        for frame in frames:
+            for stage, ms in frame.items():
+                self.profiler.record(stage, ms)
+            self.profiler.flush(self.node)
+
+    def test_percentiles_are_reported(self):
+        self._run([{'decode': float(i)} for i in range(1, 101)])
+        stats = self.profiler._format_stats()
+        self.assertIn('p50=50.00', stats)
+        self.assertIn('p95=95.00', stats)
+
+    def test_share_is_against_frame_total(self):
+        self._run([{'decode': 25.0, 'frame_total': 100.0}] * 4)
+        stats = self.profiler._format_stats()
+        self.assertIn('decode:', stats)
+        self.assertIn('share=25.0%', stats)
+        # frame_total is its own denominator and reads 100%.
+        self.assertIn('share=100.0%', stats)
+
+    def test_stages_outside_the_frame_get_no_share(self):
+        # queue_wait happens before the frame starts and e2e_age spans capture and
+        # transport too, so neither is a fraction of frame_total. Printing one
+        # produced a 141.9% column.
+        self._run([{'queue_wait': 50.0, 'e2e_age': 300.0,
+                    'decode': 25.0, 'frame_total': 100.0}] * 3)
+        stats = self.profiler._format_stats()
+        queue_col = stats.split('queue_wait:')[1].split('|')[0]
+        age_col = stats.split('e2e_age:')[1].split('|')[0]
+        self.assertNotIn('share=', queue_col)
+        self.assertNotIn('share=', age_col)
+        self.assertIn('share=25.0%', stats.split('decode:')[1].split('|')[0])
+
+    def test_no_share_column_without_a_frame_total(self):
+        self._run([{'decode': 25.0}] * 3)
+        self.assertNotIn('share=', self.profiler._format_stats())
+
+    def test_mean_min_max_are_still_reported(self):
+        # The pre-existing columns are load-bearing for anyone reading old logs.
+        self._run([{'decode': 10.0}, {'decode': 20.0}, {'decode': 30.0}])
+        stats = self.profiler._format_stats()
+        for expected in ('mean=20.00', 'min=10.00', 'max=30.00', 'n=3'):
+            self.assertIn(expected, stats)
 
 
 if __name__ == '__main__':
