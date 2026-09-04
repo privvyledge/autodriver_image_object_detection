@@ -1,5 +1,6 @@
 """Base class for YOLO-based ROS2 detection nodes."""
 import os
+import time
 import tempfile
 from collections import defaultdict
 from pathlib import Path
@@ -57,6 +58,7 @@ class BaseDetector(Node):
         'resize_image', 'half_precision', 'conf_thresh', 'iou_thresh', 'max_det',
         'classes', 'agnostic_nms', 'augment', 'verbose', 'static_camera_info',
         'update_class', 'publish_oriented_bbox', 'oriented_bbox_size_mode',
+        'debug_image_max_rate_hz',
     })
 
     def __init__(self, node_name: str):
@@ -67,6 +69,16 @@ class BaseDetector(Node):
         # setup_profiler(self); tracking_node_2d never does, and would otherwise
         # raise AttributeError inside the shared parsing path.
         self.profiler = StageProfiler(enabled=False)
+        # Debug-image publishers, registered by the subclass that creates them.
+        # Empty means "this subclass never told us", which fails OPEN -- see
+        # _debug_image_subscribed().
+        self._debug_image_pubs = []
+        self._debug_render_logged = None
+        # Wall-clock of the last debug frame we let through, and whether THIS frame
+        # was allowed. The worker reads the flag so a rate-skipped frame is not
+        # published even when show_image built the image anyway.
+        self._debug_image_last_t = None
+        self._debug_render_wanted = False
 
     def _init_callback_groups(self) -> None:
         self._sub_cb_group = MutuallyExclusiveCallbackGroup()
@@ -90,6 +102,26 @@ class BaseDetector(Node):
         self.declare_parameter('use_gpu', d.get('use_gpu', True))
         self.declare_parameter('show_image', d.get('show_image', False))
         self.declare_parameter('publish_debug_image', d.get('publish_debug_image', True))
+        # DEFAULT IS UNCAPPED, deliberately. A subscriber is not necessarily a human:
+        # stream.launch.py wires a video_recorder_node onto yolo/detection_image when
+        # save_videos is on, and it is handed fps=30.0 while the cap would feed it 10 Hz
+        # -- a silently wrong recording, from a default nobody set. The gate asks "is
+        # anyone listening", which a recorder answers correctly; a cap overrides that
+        # answer, and rmw cannot tell a recorder from a viewer. A human watching a
+        # stream is a human who can set this; a recorder cannot. So capping is opt-in,
+        # for deployments that have checked what subscribes.
+        self.declare_parameter(
+            'debug_image_max_rate_hz', d.get('debug_image_max_rate_hz', 0.0),
+            descriptor=ParameterDescriptor(
+                description=(
+                    'Maximum rate at which the debug images are rendered and published, '
+                    'in Hz. 0 or negative (the DEFAULT) means uncapped. Only bites when '
+                    'something is actually subscribed -- with no subscriber the work is '
+                    'skipped entirely regardless of this. Set it only if you know what '
+                    'subscribes: a video recorder is a subscriber too, and capping it '
+                    'silently produces a short recording. Does NOT apply to the local '
+                    'show_image windows.'),
+                type=ParameterType.PARAMETER_DOUBLE))
         self.declare_parameter(
             'model_path',
             d.get('model_path', 'yolo11n-seg.engine'),
@@ -199,6 +231,8 @@ class BaseDetector(Node):
         self.use_gpu = gp('use_gpu').get_parameter_value().bool_value
         self.show_image = gp('show_image').get_parameter_value().bool_value
         self.publish_debug_image = gp('publish_debug_image').get_parameter_value().bool_value
+        self.debug_image_max_rate_hz = gp(
+            'debug_image_max_rate_hz').get_parameter_value().double_value
         self.model_path = gp('model_path').get_parameter_value().string_value
         self.export_model_format = gp('export_model_format').get_parameter_value().string_value
         self.export_and_exit = gp('export_and_exit').get_parameter_value().bool_value
@@ -504,6 +538,59 @@ class BaseDetector(Node):
             self.get_logger().error(f'Inference error: {e}')
             self.results = None
 
+    def _debug_image_subscribed(self):
+        """True if any registered debug-image publisher has a live subscriber.
+
+        Fails OPEN: a subclass that registers nothing gets True, so this gate can
+        never silently suppress a topic the base class does not know about.
+        `get_subscription_count()` is a local rmw counter read -- no discovery
+        round trip -- so calling it per frame is free relative to the ~13.5 ms of
+        rendering and encoding it decides against.
+        """
+        if not self._debug_image_pubs:
+            return True
+        return any(pub.get_subscription_count() > 0 for pub in self._debug_image_pubs)
+
+    def _debug_image_rate_ok(self):
+        """True if enough wall time has passed to render another debug frame.
+
+        SIDE EFFECT: advances the pacing clock when it returns True, so call it at
+        most once per frame and only when the frame would otherwise be rendered.
+
+        `time.monotonic()`, not the ROS clock: this paces WORK done on the wall, and
+        under a bag replay with `use_sim_time` the ROS clock can stall or jump, which
+        would either freeze the stream or let every frame through.
+
+        A cap of 0 or less is uncapped. The cap exists for the case where somebody IS
+        watching -- with no subscriber the work is skipped entirely regardless.
+        """
+        if self.debug_image_max_rate_hz <= 0.0:
+            return True
+        now = time.monotonic()
+        if (self._debug_image_last_t is not None
+                and (now - self._debug_image_last_t) < 1.0 / self.debug_image_max_rate_hz):
+            return False
+        self._debug_image_last_t = now
+        return True
+
+    def _log_debug_render_state(self, rendering):
+        """Say once, on each transition, whether the debug images are being made.
+
+        Without this, `publish_debug_image: True` plus an empty topic is
+        indistinguishable from a broken renderer.
+        """
+        if self._debug_render_logged == rendering:
+            return
+        self._debug_render_logged = rendering
+        if rendering:
+            self.get_logger().info(
+                'Debug images: a subscriber is present, rendering resumed.')
+        else:
+            self.get_logger().info(
+                'Debug images: no subscriber on any debug topic, skipping '
+                'result.plot() and the mask composite. They resume '
+                'automatically when something subscribes.')
+
     def create_detections_array(self, result, header):
         """Parse a single Ultralytics result into a Detection2DArray.
 
@@ -528,8 +615,24 @@ class BaseDetector(Node):
         detections_msg.header.frame_id = header.frame_id
 
         # result.plot() rasterises boxes/masks/labels onto a fresh image and is
-        # expensive (notably on Jetson). Only render when a consumer exists.
-        render = self.show_image or self.publish_debug_image
+        # expensive (notably on Jetson). Only render when a consumer exists --
+        # and "enabled" is not a consumer: measured on velox1, plot + the mask
+        # composite + encode + publish are 13.51 ms of a 63.88 ms frame (21.1%)
+        # for three topics nothing was subscribed to.
+        subscribed = self.publish_debug_image and self._debug_image_subscribed()
+        # Log on the SUBSCRIBER transition only. Keying it on the rate decision as
+        # well would emit a line every other frame.
+        if self.publish_debug_image:
+            self._log_debug_render_state(subscribed)
+        # Short-circuits, so the pacing clock only advances when there is a consumer.
+        wanted = subscribed and self._debug_image_rate_ok()
+        self._debug_render_wanted = wanted
+        # show_image is deliberately NOT rate-capped: it is an explicit developer
+        # opt-in with its own flag, and a throttled local window would be a surprise.
+        # It can therefore force the render while `wanted` stays False, which is
+        # exactly why the worker publishes off `_debug_render_wanted` and not off
+        # `detection_image is not None`.
+        render = self.show_image or wanted
         detection_image = None
         if render:
             with self.profiler.measure('msg_plot'):
@@ -628,6 +731,11 @@ class BaseDetector(Node):
             name, val, ptype = param.name, param.value, param.type_
             if name == 'publish_debug_image' and ptype == Parameter.Type.BOOL:
                 self.publish_debug_image = val
+            elif name == 'debug_image_max_rate_hz' and ptype == Parameter.Type.DOUBLE:
+                self.debug_image_max_rate_hz = val
+                # Drop the pacing clock so a raised cap takes effect on the next
+                # frame instead of waiting out the old, longer interval.
+                self._debug_image_last_t = None
             elif name == 'track_2d' and ptype == Parameter.Type.BOOL:
                 self.track_2d = val
             elif name == 'tracker_2d.path' and ptype == Parameter.Type.STRING:

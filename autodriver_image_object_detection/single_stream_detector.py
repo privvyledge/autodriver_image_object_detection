@@ -99,6 +99,13 @@ class SingleStreamDetector(BaseDetector):
                 self.image_message_type, self.segmentation_image_topic, self.queue_size)
             self.segmentation_mask_image_pub = self.create_publisher(
                 self.image_message_type, self.segmentation_mask_image_topic, self.queue_size)
+            # Registered with the base class so create_detections_array() can skip
+            # rendering when nobody is listening on any of them.
+            self._debug_image_pubs = [
+                self.detection_image_pub,
+                self.segmentation_image_pub,
+                self.segmentation_mask_image_pub,
+            ]
 
         self.profiler = setup_profiler(self)
 
@@ -208,24 +215,41 @@ class SingleStreamDetector(BaseDetector):
                     self.detection_results_pub.publish(detection_msg)
                 self._record_e2e_age(msg_timestamp)
 
-                if detection_image is not None and self.publish_debug_image:
-                    with self.profiler.measure('dbg_encode'):
-                        if conversion is not None:
-                            detection_image = cv2.cvtColor(detection_image, inverse_conversion)
+                # detection_image is already None when the base class found no
+                # subscriber, so this block is normally skipped whole. The
+                # _debug_image_pubs test also covers publish_debug_image being
+                # switched on at runtime, when the publishers were never created.
+                # _debug_render_wanted, not `detection_image is not None`, is the
+                # PUBLISH authority: show_image is uncapped and can build an image on
+                # a frame the rate cap refused, and that image must not go out. It is
+                # applied to each per-topic gate below rather than to this outer one,
+                # because the colour-mask window lives inside this block and must
+                # keep updating at full rate like the other two.
+                publish_ok = self._debug_render_wanted
+                if (detection_image is not None and self.publish_debug_image
+                        and self._debug_image_pubs and (publish_ok or self.show_image)):
+                    # Each topic pays for its own encode, inside its own
+                    # subscriber gate: a viewer watching only detection_image
+                    # should not pay for the mask and colour-mask encodes.
+                    if (publish_ok and self.detection_image_topic
+                            and self.detection_image_pub.get_subscription_count() > 0):
+                        with self.profiler.measure('dbg_encode'):
+                            if conversion is not None:
+                                detection_image = cv2.cvtColor(detection_image, inverse_conversion)
 
-                        if self.image_message_format in ('compressed', 'packet'):
-                            det_img_msg = self.bridge.cv2_to_compressed_imgmsg(
-                                detection_image, dst_format=compressed_msg_codec)
-                        else:
-                            det_img_msg = self.bridge.cv2_to_imgmsg(detection_image, encoding=msg_fmt)
-                        det_img_msg.header.frame_id = image_frame_id
-                        det_img_msg.header.stamp = msg_timestamp
-
-                    if self.detection_image_topic:
+                            if self.image_message_format in ('compressed', 'packet'):
+                                det_img_msg = self.bridge.cv2_to_compressed_imgmsg(
+                                    detection_image, dst_format=compressed_msg_codec)
+                            else:
+                                det_img_msg = self.bridge.cv2_to_imgmsg(detection_image, encoding=msg_fmt)
+                            det_img_msg.header.frame_id = image_frame_id
+                            det_img_msg.header.stamp = msg_timestamp
                         with self.profiler.measure('dbg_publish'):
                             self.detection_image_pub.publish(det_img_msg)
 
-                    if self.segmentation_mask_image_topic and mask_img is not None:
+                    if (publish_ok and self.segmentation_mask_image_topic
+                            and mask_img is not None
+                            and self.segmentation_mask_image_pub.get_subscription_count() > 0):
                         with self.profiler.measure('dbg_encode'):
                             if self.image_message_format in ('compressed', 'packet'):
                                 mask_msg = self.bridge.cv2_to_compressed_imgmsg(
@@ -237,7 +261,16 @@ class SingleStreamDetector(BaseDetector):
                         with self.profiler.measure('dbg_publish'):
                             self.segmentation_mask_image_pub.publish(mask_msg)
 
-                    if self.segmentation_image_topic and mask_img is not None:
+                    # show_image is a consumer too, so the colour mask must be BUILT
+                    # for the local window even with nothing subscribed -- the same
+                    # rule the base class applies to the 'detection' and 'mask'
+                    # windows. Only the encode and publish go behind the subscriber
+                    # test; putting the imshow there as well silently killed this one
+                    # window while the other two kept working.
+                    cmask_subscribed = (
+                        publish_ok and self.segmentation_image_topic
+                        and self.segmentation_image_pub.get_subscription_count() > 0)
+                    if mask_img is not None and (self.show_image or cmask_subscribed):
                         with self.profiler.measure('dbg_encode'):
                             cv_image_inv = cv_image
                             if inverse_conversion is not None:
@@ -253,6 +286,7 @@ class SingleStreamDetector(BaseDetector):
                                 )
                                 self.show_image = False
 
+                    if mask_img is not None and cmask_subscribed:
                         with self.profiler.measure('dbg_encode'):
                             if self.image_message_format in ('compressed', 'packet'):
                                 cmask_msg = self.bridge.cv2_to_compressed_imgmsg(

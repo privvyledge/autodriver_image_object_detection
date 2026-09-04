@@ -136,6 +136,9 @@ class MultiStreamDetector(BaseDetector):
                     'mask': self.create_publisher(
                         Image, f'{camera}/yolo/detection/segmentation_mask', self.queue_size),
                 }
+                # Registered with the base class so create_detections_array() can
+                # skip rendering when no camera's debug topics have a subscriber.
+                self._debug_image_pubs.extend(self.debug_pubs[camera].values())
 
         self.profiler = setup_profiler(self)
 
@@ -162,22 +165,33 @@ class MultiStreamDetector(BaseDetector):
         pubs = self.debug_pubs.get(camera, {})
         header = self.headers[camera]
 
-        det_img = cv2.cvtColor(detection_image, meta['inverse_conversion']) if meta.get('inverse_conversion') else detection_image
-        det_msg = self.bridge.cv2_to_imgmsg(det_img, encoding=meta['msg_fmt'])
-        det_msg.header = header
-        pubs['detection'].publish(det_msg)
+        # Each topic pays for its own encode, inside its own subscriber gate. The
+        # base class has already skipped the render entirely when no debug topic
+        # on any camera has a listener; this is the per-camera, per-topic half.
+        def _subscribed(key):
+            pub = pubs.get(key)
+            return (self._debug_render_wanted and pub is not None
+                    and pub.get_subscription_count() > 0)
+
+        if _subscribed('detection'):
+            det_img = cv2.cvtColor(detection_image, meta['inverse_conversion']) if meta.get('inverse_conversion') else detection_image
+            det_msg = self.bridge.cv2_to_imgmsg(det_img, encoding=meta['msg_fmt'])
+            det_msg.header = header
+            pubs['detection'].publish(det_msg)
 
         if mask_img is not None:
-            mask_msg = self.bridge.cv2_to_imgmsg(mask_img, encoding='mono8')
-            mask_msg.header = header
-            pubs['mask'].publish(mask_msg)
+            if _subscribed('mask'):
+                mask_msg = self.bridge.cv2_to_imgmsg(mask_img, encoding='mono8')
+                mask_msg.header = header
+                pubs['mask'].publish(mask_msg)
 
-            src = self.images[camera]
-            src_inv = cv2.cvtColor(src, meta['inverse_conversion']) if meta.get('inverse_conversion') else src
-            color_mask = cv2.bitwise_and(src_inv, src_inv, mask=mask_img)
-            cmask_msg = self.bridge.cv2_to_imgmsg(color_mask, encoding=meta['msg_fmt'])
-            cmask_msg.header = header
-            pubs['segmentation'].publish(cmask_msg)
+            if _subscribed('segmentation'):
+                src = self.images[camera]
+                src_inv = cv2.cvtColor(src, meta['inverse_conversion']) if meta.get('inverse_conversion') else src
+                color_mask = cv2.bitwise_and(src_inv, src_inv, mask=mask_img)
+                cmask_msg = self.bridge.cv2_to_imgmsg(color_mask, encoding=meta['msg_fmt'])
+                cmask_msg.header = header
+                pubs['segmentation'].publish(cmask_msg)
 
     # --------------------------------------------------------------- callbacks
 
