@@ -14,7 +14,10 @@ import math
 
 import pytest
 
-from test_oriented_bbox import SHAPES, _make, build_result
+import numpy as np
+
+from test_detections_2d import FakeBoxes, FakeResult
+from test_oriented_bbox import NAMES, SHAPES, _make, build_result
 
 #: Box centre minus mask centre, in pixels: nonzero so the two cannot be confused.
 BOX_OFFSET = (7.0, -5.0)
@@ -25,6 +28,12 @@ def offset_result():
     result.boxes.xywh[:, 0] += BOX_OFFSET[0]
     result.boxes.xywh[:, 1] += BOX_OFFSET[1]
     return result
+
+
+def _capture_warnings(node):
+    lines = []
+    node.get_logger().warning = lambda m, **kw: lines.append(m)
+    return lines
 
 
 def centroid(det):
@@ -90,6 +99,41 @@ class TestMaskCentroid:
         for det in msg.detections:
             assert (det.bbox.size_x, det.bbox.size_y) == (0.0, 0.0)
             assert centroid(det) == (0.0, 0.0)
+
+    def test_no_masks_warns_once_across_frames(self, make_node, model_path):
+        node, header = _make(make_node, model_path, publish_mask_centroid=True)
+        warnings = _capture_warnings(node)
+        for _ in range(2):
+            result = offset_result()
+            result.masks = None
+            node.create_detections_array(result, header)
+        assert len(warnings) == 1
+        assert 'no instance masks' in warnings[0]
+
+    def test_masks_present_do_not_warn(self, make_node, model_path):
+        node, header = _make(make_node, model_path, publish_mask_centroid=True)
+        warnings = _capture_warnings(node)
+        node.create_detections_array(offset_result(), header)
+        assert warnings == []
+
+    def test_no_masks_with_the_flag_off_does_not_warn(self, make_node, model_path):
+        node, header = _make(make_node, model_path)
+        warnings = _capture_warnings(node)
+        result = offset_result()
+        result.masks = None
+        node.create_detections_array(result, header)
+        assert warnings == []
+
+    def test_empty_frame_from_a_segmentation_model_does_not_warn(self, make_node, model_path):
+        # A segmentation model also returns masks=None, but only when there are
+        # no boxes. That is a normal frame, not a detect-only model.
+        node, header = _make(make_node, model_path, publish_mask_centroid=True)
+        warnings = _capture_warnings(node)
+        empty = FakeResult(FakeBoxes([], [], [], None), None, NAMES, (96, 160),
+                           np.zeros((96, 160, 3), dtype=np.uint8))
+        msg, _, _ = node.create_detections_array(empty, header)
+        assert msg.detections == []
+        assert warnings == []
 
     def test_is_live_reconfigurable(self, make_node, model_path):
         from rclpy.parameter import Parameter

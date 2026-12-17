@@ -79,6 +79,9 @@ class BaseDetector(Node):
         # published even when show_image built the image anyway.
         self._debug_image_last_t = None
         self._debug_render_wanted = False
+        # Latched by the first frame that has boxes but no masks while
+        # publish_mask_centroid is on; see create_detections_array().
+        self._mask_centroid_warned = False
 
     def _init_callback_groups(self) -> None:
         self._sub_cb_group = MutuallyExclusiveCallbackGroup()
@@ -701,6 +704,17 @@ class BaseDetector(Node):
                 and result.masks is not None):
             with self.profiler.measure('msg_maskxy'):
                 mask_polys = result.masks.xy
+        elif (self.publish_mask_centroid and result.masks is None and len(all_xywh)
+                and not self._mask_centroid_warned):
+            # Boxes but no masks means a detect-only model: every box below is
+            # flagged as maskless. A segmentation model also gives masks=None,
+            # but only on a frame with no boxes, hence the len() check.
+            self._mask_centroid_warned = True
+            self.get_logger().warning(
+                'publish_mask_centroid is on but the loaded model gives no '
+                'instance masks, so every detection is published with '
+                'size_x = size_y = 0 and centroid (0, 0). Load a segmentation '
+                'model, or turn publish_mask_centroid off.')
 
         for i, (bbox, cls, conf) in enumerate(zip(all_xywh, all_cls, all_conf)):
             x, y, w, h = bbox
