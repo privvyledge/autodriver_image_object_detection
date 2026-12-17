@@ -14,7 +14,7 @@ except ImportError:
     print("nav2_dynamic_msgs not found. ")
 
 
-def pack_2d_detection(x, y, size_x, size_y, class_id, conf, id, theta=0.0):
+def pack_2d_detection(x, y, size_x, size_y, class_id, conf, id, theta=0.0, centroid=None):
     """Pack one detection into a vision_msgs/Detection2D.
 
     Position and size are PIXELS in the frame named by the enclosing
@@ -26,6 +26,10 @@ def pack_2d_detection(x, y, size_x, size_y, class_id, conf, id, theta=0.0):
     box is rotated, so size_x is the extent along theta and size_y the extent
     perpendicular to it -- consumers that assume an axis-aligned box must check
     theta before using the sizes.
+
+    centroid, when given, is the (u, v) pixel area centroid of the instance
+    mask; it goes in results[0].pose.pose.position.x/y. Without it that
+    position stays (0, 0).
     """
     detection = Detection2D()
     detection.bbox.center.position.x = float(x)
@@ -37,6 +41,9 @@ def pack_2d_detection(x, y, size_x, size_y, class_id, conf, id, theta=0.0):
     hypothesis = ObjectHypothesisWithPose()
     hypothesis.hypothesis.class_id = class_id
     hypothesis.hypothesis.score = float(conf)
+    if centroid is not None:
+        hypothesis.pose.pose.position.x = float(centroid[0])
+        hypothesis.pose.pose.position.y = float(centroid[1])
     detection.results.append(hypothesis)
     return detection
 

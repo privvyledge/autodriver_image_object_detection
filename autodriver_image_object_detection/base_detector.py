@@ -58,7 +58,7 @@ class BaseDetector(Node):
         'resize_image', 'half_precision', 'conf_thresh', 'iou_thresh', 'max_det',
         'classes', 'agnostic_nms', 'augment', 'verbose', 'static_camera_info',
         'update_class', 'publish_oriented_bbox', 'oriented_bbox_size_mode',
-        'debug_image_max_rate_hz',
+        'publish_mask_centroid', 'debug_image_max_rate_hz',
     })
 
     def __init__(self, node_name: str):
@@ -222,6 +222,18 @@ class BaseDetector(Node):
                     "4*sqrt(lambda) of the equivalent ellipse, so size_x/size_y "
                     "is exactly the second-moment elongation "
                     "sqrt(lambda_major/lambda_minor).")))
+        self.declare_parameter(
+            'publish_mask_centroid', d.get('publish_mask_centroid', False),
+            ParameterDescriptor(
+                type=ParameterType.PARAMETER_BOOL,
+                description=(
+                    'Write the instance mask area centroid (pixels, same frame '
+                    'as bbox) into Detection2D.results[0].pose.pose.position. '
+                    'A detection with no usable mask then gets size_x = '
+                    'size_y = 0 and the centroid left at (0, 0), since theta '
+                    '= 0 is also a real axis. Off by default because it '
+                    'changes size_x/size_y on those detections. Independent '
+                    'of publish_oriented_bbox; requires a segmentation model.')))
 
     def _read_common_params(self) -> None:
         """Read all common parameters into self.* and initialise shared state."""
@@ -254,6 +266,7 @@ class BaseDetector(Node):
         self.static_camera_info = gp('static_camera_info').get_parameter_value().bool_value
         self.publish_oriented_bbox = gp('publish_oriented_bbox').get_parameter_value().bool_value
         self.oriented_bbox_size_mode = gp('oriented_bbox_size_mode').get_parameter_value().string_value
+        self.publish_mask_centroid = gp('publish_mask_centroid').get_parameter_value().bool_value
         if self.oriented_bbox_size_mode not in ('obb', 'moments'):
             self.get_logger().warn(
                 f"Unsupported oriented_bbox_size_mode '{self.oriented_bbox_size_mode}'; "
@@ -603,6 +616,11 @@ class BaseDetector(Node):
         extents in size_x/size_y. See _param_defaults / declare_common_params for
         the two parameters, and utils.geometry_utils.polygon_axis for the math.
 
+        With publish_mask_centroid set, each detection carrying a usable mask
+        also gets the mask's area centroid (pixels, same frame as bbox) in
+        results[0].pose.pose.position; one without gets size_x = size_y = 0 and
+        the centroid left at (0, 0).
+
         Args:
             result: A single element from the Ultralytics Results list.
             header: The ROS2 Header to stamp the Detection2DArray.
@@ -679,7 +697,8 @@ class BaseDetector(Node):
         # boxes.xywh and index-aligned with it. .xy rescales on every access, so
         # take it once.
         mask_polys = None
-        if self.publish_oriented_bbox and result.masks is not None:
+        if ((self.publish_oriented_bbox or self.publish_mask_centroid)
+                and result.masks is not None):
             with self.profiler.measure('msg_maskxy'):
                 mask_polys = result.masks.xy
 
@@ -687,18 +706,27 @@ class BaseDetector(Node):
             x, y, w, h = bbox
             track_id = track_ids[i] if track_ids is not None else -1
             theta = 0.0
+            axis = None
+            centroid = None
 
             if mask_polys is not None and i < len(mask_polys):
                 with self.profiler.measure('msg_axis'):
                     axis = polygon_axis(mask_polys[i])
+            if axis is not None and self.publish_oriented_bbox:
+                theta = axis.angle
+                if self.oriented_bbox_size_mode == 'moments':
+                    # size_x / size_y is then exactly the second-moment
+                    # elongation sqrt(lambda_major / lambda_minor).
+                    w, h = axis.ellipse_major, axis.ellipse_minor
+                else:
+                    w, h = axis.major, axis.minor
+            if self.publish_mask_centroid:
                 if axis is not None:
-                    theta = axis.angle
-                    if self.oriented_bbox_size_mode == 'moments':
-                        # size_x / size_y is then exactly the second-moment
-                        # elongation sqrt(lambda_major / lambda_minor).
-                        w, h = axis.ellipse_major, axis.ellipse_minor
-                    else:
-                        w, h = axis.major, axis.minor
+                    centroid = (axis.cx, axis.cy)
+                else:
+                    # No usable mask. theta == 0.0 is also a real axis, so the
+                    # flag is zero sizes, with the centroid left at (0, 0).
+                    w, h = 0.0, 0.0
 
             if (self.track_2d and self.plot_tracks
                     and hasattr(self, 'track_history')):
@@ -719,7 +747,7 @@ class BaseDetector(Node):
 
             detections_msg.detections.append(
                 pack_2d_detection(x, y, w, h, result.names.get(int(cls)), conf,
-                                  id=track_id, theta=theta)
+                                  id=track_id, theta=theta, centroid=centroid)
             )
 
         return detections_msg, detection_image, mask_img
@@ -752,6 +780,8 @@ class BaseDetector(Node):
                 self.plot_tracks = val
             elif name == 'publish_oriented_bbox' and ptype == Parameter.Type.BOOL:
                 self.publish_oriented_bbox = val
+            elif name == 'publish_mask_centroid' and ptype == Parameter.Type.BOOL:
+                self.publish_mask_centroid = val
             elif name == 'oriented_bbox_size_mode' and ptype == Parameter.Type.STRING:
                 if val in ('obb', 'moments'):
                     self.oriented_bbox_size_mode = val

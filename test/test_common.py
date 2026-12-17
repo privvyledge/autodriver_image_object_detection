@@ -78,6 +78,17 @@ class TestPack2dDetection(unittest.TestCase):
         self.assertAlmostEqual(det.bbox.center.position.x, 1.5)
         self.assertEqual(det.id, '-1')
 
+    def test_centroid_goes_in_the_hypothesis_pose(self):
+        det = pack_2d_detection(10, 20, 30, 40, 'car', 0.9, 7, centroid=(np.float32(11.5), 21.25))
+        self.assertAlmostEqual(det.results[0].pose.pose.position.x, 11.5)
+        self.assertAlmostEqual(det.results[0].pose.pose.position.y, 21.25)
+        self.assertAlmostEqual(det.bbox.center.position.x, 10.0)
+
+    def test_no_centroid_leaves_the_pose_at_zero(self):
+        det = pack_2d_detection(10, 20, 30, 40, 'car', 0.9, 7)
+        self.assertEqual(det.results[0].pose.pose.position.x, 0.0)
+        self.assertEqual(det.results[0].pose.pose.position.y, 0.0)
+
 
 class TestPackDerivedObjectMsg(unittest.TestCase):
 
